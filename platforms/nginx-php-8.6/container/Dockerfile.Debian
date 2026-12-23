@@ -1,0 +1,157 @@
+## Sources to build the container
+FROM debian:trixie
+
+# Force root privileges for the initial setup steps
+USER root
+
+# Tell debconf to run in non-interactive mode
+ENV DEBIAN_FRONTEND=noninteractive
+
+# Environment variables
+ARG UID
+ARG GID
+ENV UID=${UID}
+ENV GID=${GID}
+ARG USER
+ARG GROUP
+ENV USER=${USER}
+ENV GROUP=${GROUP}
+
+# Make sure the repository information is up to date and apply security updates
+RUN apt update && apt -y dist-upgrade
+
+## Setup container custom user and group
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    bash \
+    sudo \
+    && rm -rf /var/lib/apt/lists/*
+
+# Create user and group (Safely handling already existing UIDs/GIDs)
+RUN if getent group ${GID} >/dev/null; then \
+        # If GID exists, rename it to your custom group name
+        EXISTING_GROUP=$(getent group ${GID} | cut -d: -f1); \
+        groupmod -n ${GROUP} ${EXISTING_GROUP}; \
+    else \
+        groupadd -g ${GID} ${GROUP}; \
+    fi \
+    && if getent passwd ${UID} >/dev/null; then \
+        # If UID exists, rename it and assign it to the target group
+        EXISTING_USER=$(getent passwd ${UID} | cut -d: -f1); \
+        usermod -l ${USER} -g ${GROUP} -d /home/${USER} -m -s /bin/bash ${EXISTING_USER}; \
+    else \
+        useradd -m -u ${UID} -g ${GROUP} -s /bin/bash ${USER}; \
+    fi \
+    && echo "${USER} ALL=(ALL) NOPASSWD: ALL" >> /etc/sudoers
+
+## OS packages required (Added locales here to fix localedef)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    systemd \
+    curl \
+    wget \
+    openssl \
+    ca-certificates \
+    nginx \
+    supervisor \
+    cron \
+    locales \
+    && rm -rf /var/lib/apt/lists/*
+
+# Set locale (fix locale warnings)
+RUN localedef -c -i en_US -f UTF-8 en_US.UTF-8 || true; \
+    echo "Etc/UTC" > /etc/timezone
+
+# Apply the clean terminal prompt system-wide for all users
+RUN echo 'export PS1="\w\$ "' >> /etc/bash.bashrc
+
+# Ondřej Surý PPA repository setup - Download the official signing key and append the Sury PHP source list for Debian Trixie
+RUN curl -sSLo /tmp/debsuryorg-archive-keyring.deb https://packages.sury.org/debsuryorg-archive-keyring.deb \
+    && dpkg -i /tmp/debsuryorg-archive-keyring.deb \
+    && echo "deb [signed-by=/usr/share/keyrings/debsuryorg-archive-keyring.gpg] https://packages.sury.org/php/ trixie main" > /etc/apt/sources.list.d/php.list \
+    && rm -f /tmp/debsuryorg-archive-keyring.deb
+
+## Install PHP 8.6 package array directly from the updated repository index
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    php8.6-cli \
+    php8.6-fpm \
+    php8.6-common \
+    php8.6-xml \
+    php8.6-curl \
+    php8.6-gd \
+    php8.6-imagick \
+    php8.6-imap \
+    php8.6-mbstring \
+    php8.6-bcmath \
+    php8.6-soap \
+    php8.6-intl \
+    php8.6-bz2 \
+    php8.6-zip \
+    php8.6-gmp \
+    php8.6-ldap \
+    php8.6-apcu \
+    php8.6-xsl \
+    ## Databases
+    php8.6-sqlite3 \
+    # Mysql / MariaDB
+    #php8.6-mysql \
+    # PostgreSQL
+    php8.6-pgsql \
+    # ODBC
+    #php8.6-odbc \
+    # RabbitMQ / AMQP
+    php8.6-amqp \
+    # Redis
+    #php8.6-redis \
+    # MongoDB
+    #php8.6-mongodb \
+    # Process Control / pcntl (Built-in by default inside php8.6-cli; no package needed)
+    # Clear cache
+    && apt-get clean \
+    && rm -rf /var/lib/apt/lists/*
+
+## Configure NGINX and remove created its default html directory
+COPY config/nginx/nginx.conf /etc/nginx/nginx.conf
+COPY config/nginx/conf.d /etc/nginx/conf.d/
+RUN rm -rf /var/www/html
+
+## Configure PHP-FPM to target native Debian FPM directory locations
+COPY config/php/conf.d/fpm-pool.conf /etc/php/8.6/fpm/pool.d/www.conf
+COPY config/php/conf.d/php.ini /etc/php/8.6/fpm/conf.d/99-custom.ini
+
+## Create system path shortcut mapping for Supervisor
+RUN ln -s /usr/sbin/php-fpm8.6 /usr/sbin/php-fpm85
+
+## Configure Supervisor
+COPY config/supervisor/supervisord.conf /etc/supervisor/supervisord.conf
+COPY config/supervisor/conf.d/. /etc/supervisor/conf.d/
+
+## Create predefined Crontab and apply file permissions
+COPY config/crontab /var/spool/cron/crontabs/root
+RUN chmod 0644 /var/spool/cron/crontabs/root
+
+## PHP Composer
+COPY --from=composer:latest /usr/bin/composer /usr/local/bin/composer
+
+## Configure XDebug - (optional - uncomment line to use it)
+#COPY config/php/xdebug.ini /usr/local/etc/php/conf.d/xdebug.ini
+
+## Create project root and set it as work directory
+RUN mkdir -p /var/www
+WORKDIR /var/www
+
+## Add application from docker-compose.yml -> volumes: source
+COPY --chown=${USER}:${GROUP} ../ /var/www
+
+## Remove unused directories
+RUN rm -rf /var/www/html /var/www/localhost
+
+## Make sure files/folders needed by the processes are accessible when they run under the user
+RUN chown -R ${USER}:${GROUP} /var/www /run /var/lib/nginx /var/log/nginx
+
+## Switch to use a non-root user from here on
+USER ${USER}
+
+## Expose as many ports as required - NGINX: 80 / XDebug: 9003
+EXPOSE 80
+
+## Let supervisord start nginx & php-fpm
+CMD ["/usr/bin/supervisord", "-c", "/etc/supervisor/supervisord.conf"]

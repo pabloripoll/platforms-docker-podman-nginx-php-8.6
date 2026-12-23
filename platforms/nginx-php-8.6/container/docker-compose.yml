@@ -1,0 +1,25 @@
+services:
+
+  api:
+    image: ${COMPOSE_CAAS}:${COMPOSE_IMGK}
+    pull_policy: never
+    build:
+      context: ./
+      dockerfile: Dockerfile
+      args:
+        - UID=${UID:-1000}
+        - GID=${GID:-1000}
+        - USER=${COMPOSE_USER}
+        - GROUP=${COMPOSE_GROUP}
+    container_name: ${COMPOSE_CAAS}
+    volumes:
+      - type: bind
+        source: ${COMPOSE_BIND}
+        target: /var/www
+    deploy:
+      resources:
+        limits:
+          cpus: ${COMPOSE_CPUS}
+          memory: ${COMPOSE_MEMO}
+    tty: true
+    restart: unless-stopped

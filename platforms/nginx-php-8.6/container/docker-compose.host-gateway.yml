@@ -1,0 +1,7 @@
+services:
+
+  api:
+    ports:
+      - ${COMPOSE_HOST}:${COMPOSE_PORT}:80
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
